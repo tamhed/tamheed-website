@@ -1,10 +1,31 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { ArrowDown, Info, ShieldAlert, Sparkles } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowDown, Info, Loader2, ShieldAlert, Sparkles } from "lucide-react";
 import { AndroidIcon, DesktopIcon } from "./StoreIcons";
 
 type DetectedOS = "android" | "desktop" | "other";
+type PlatformKey = "desktop" | "android";
+
+const WARM_COOLDOWN_MS = 5 * 60 * 1000; // 5 min per platform
+const SESSION_WARM_PREFIX = "tmheed_warmed_";
+const warmedTimestamps = new Map<string, number>();
+
+function prewarmDownload(href: string, key: PlatformKey) {
+  const now = Date.now();
+  const last = warmedTimestamps.get(key) ?? 0;
+  if (now - last < WARM_COOLDOWN_MS) return;
+  warmedTimestamps.set(key, now);
+
+  fetch(href, {
+    method: "HEAD",
+    cache: "no-store",
+    credentials: "same-origin",
+  }).catch(() => {
+    // Allow retry on next interaction if pre-warm failed
+    warmedTimestamps.delete(key);
+  });
+}
 
 interface SmartDownloadButtonsProps {
   hasDesktopApp: boolean;
@@ -23,6 +44,10 @@ export function SmartDownloadButtons({
 }: SmartDownloadButtonsProps) {
   const [detectedOs, setDetectedOs] = useState<DetectedOS>("other");
   const [notice, setNotice] = useState<string | null>(null);
+  const [startingPlatform, setStartingPlatform] = useState<PlatformKey | null>(
+    null
+  );
+  const resetTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const ua = navigator.userAgent || "";
@@ -30,14 +55,62 @@ export function SmartDownloadButtons({
     const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
     const isDesktop = /Windows|Macintosh|Linux/i.test(ua) && !isMobile;
 
+    let detected: DetectedOS = "other";
     if (isAndroid) {
-      setDetectedOs("android");
+      detected = "android";
     } else if (isDesktop) {
-      setDetectedOs("desktop");
-    } else {
-      setDetectedOs("other");
+      detected = "desktop";
     }
+    setDetectedOs(detected);
+
+    // Pre-warm the most likely download endpoint once per tab session
+    const target: { key: PlatformKey; href: string } | null =
+      detected === "android" && hasAndroidApp
+        ? { key: "android", href: "/download" }
+        : detected === "desktop" && hasDesktopApp
+        ? { key: "desktop", href: "/download?platform=desktop" }
+        : null;
+
+    if (!target) return;
+
+    const sessionKey = `${SESSION_WARM_PREFIX}${target.key}`;
+    try {
+      if (window.sessionStorage.getItem(sessionKey) === "1") return;
+    } catch {
+      // sessionStorage may be blocked in strict privacy modes
+    }
+
+    const timer = window.setTimeout(() => {
+      try {
+        window.sessionStorage.setItem(sessionKey, "1");
+      } catch {
+        // Ignore storage errors
+      }
+      prewarmDownload(target.href, target.key);
+    }, 600);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [hasAndroidApp, hasDesktopApp]);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
   }, []);
+
+  const handleDownloadClick = (key: PlatformKey) => {
+    setStartingPlatform(key);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      setStartingPlatform((current) => (current === key ? null : current));
+    }, 3500);
+  };
 
   const handleUnconfiguredClick = (platformLabel: string) => {
     setNotice(`رابط تحميل ${platformLabel} سيتوفر قريباً — ترقّبوا التحديث.`);
@@ -98,6 +171,7 @@ export function SmartDownloadButtons({
         }`}
       >
         {orderedPlatforms.map((platform) => {
+          const isStarting = startingPlatform === platform.key;
           const content = (
             <>
               {platform.recommended && (
@@ -113,14 +187,18 @@ export function SmartDownloadButtons({
                 </span>
               )}
               <span className="flex items-center justify-center w-9 h-9">
-                {platform.icon}
+                {isStarting ? (
+                  <Loader2 className="w-6 h-6 animate-spin shrink-0" />
+                ) : (
+                  platform.icon
+                )}
               </span>
               <span className="flex flex-col items-start text-right leading-tight">
                 <span className="text-[11px] opacity-80 font-medium">
-                  {platform.topCaption}
+                  {isStarting ? "يرجى الانتظار لحظة" : platform.topCaption}
                 </span>
                 <span className="font-display font-bold text-base sm:text-[17px] tracking-tight">
-                  {platform.mainTitle}
+                  {isStarting ? "جارٍ بدء التحميل..." : platform.mainTitle}
                 </span>
               </span>
             </>
@@ -134,6 +212,11 @@ export function SmartDownloadButtons({
                 key={platform.key}
                 href={platform.href}
                 download
+                onPointerEnter={() => prewarmDownload(platform.href, platform.key)}
+                onTouchStart={() => prewarmDownload(platform.href, platform.key)}
+                onFocus={() => prewarmDownload(platform.href, platform.key)}
+                onClick={() => handleDownloadClick(platform.key)}
+                aria-busy={isStarting}
                 className={baseClass}
               >
                 {content}
